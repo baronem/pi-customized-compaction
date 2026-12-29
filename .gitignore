@@ -1,0 +1,13 @@
+# Dependencies and generated output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local files
+.tmp/
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
