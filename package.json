@@ -1,0 +1,26 @@
+{
+  "name": "pi-customized-compaction",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Context-window band compaction and recovery for the Pi coding agent",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-coding-agent": "1.12.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-coding-agent": "1.12.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
