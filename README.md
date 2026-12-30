@@ -87,6 +87,8 @@ Both `compactAt` values describe used context, and whichever comes first wins. T
 
 Before calling a dedicated model, the extension estimates the required summary window (padded trigger span). If the dedicated model's window is too small, it skips the call and **notifies you first** — naming both models and the reason — because the fallback request can cost money. The same notice appears if the dedicated call fails. Once fallen back, the rest of that compaction uses the current model; if that fails too, nothing is committed.
 
+Failed summary attempts are also appended as JSON lines to `errors.jsonl` beside `settings.json`. Each line records the time, model, thinking level and sanitized cause, plus status, provider code or request ID when safely available. It does not record prompts or raw provider errors, and a log-write failure does not affect compaction.
+
 ### 2. Pi host settings: `settings.json`
 
 In Pi's **own** global or trusted project `settings.json`, set:
@@ -131,6 +133,7 @@ Layout:
 | --- | --- |
 | `index.ts` | Pi event registration, session state, diagnostics, commit adapters |
 | `src/config.ts` | Policy JSON reading/validation, native setup checks |
+| `src/error-log.ts` | Best-effort JSONL logging for failed summary attempts |
 | `src/policy.ts` | Band selection and budget formulas |
 | `src/prepare.ts` | Context accounting, projected cut selection, file lists |
 | `src/prompts.ts` | Summarizer system prompt and request builders |

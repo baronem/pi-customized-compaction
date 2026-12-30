@@ -15,6 +15,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { buildSessionProjection, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { ensureExampleSettings, loadConfig, nativeAutoDisabled, setupWarnings } from "./src/config.ts";
+import { createSummaryFailureLogger, summaryFailureLogPath } from "./src/error-log.ts";
 import { derivePolicy } from "./src/policy.ts";
 import { DETAILS_KIND, prepareCompaction } from "./src/prepare.ts";
 import { summarizeCompaction } from "./src/summarize.ts";
@@ -219,6 +220,9 @@ export function createCustomizedCompaction(options: CustomizedCompactionOptions 
     const states = new Map<string, SessionState>();
     let operationSequence = 0;
 
+    const resolveConfigPath = (): string =>
+      options.configPath ?? join(getAgentDir(), "pi-customized-compaction", "settings.json");
+
     const stateFor = (ctx: ExtensionContext): SessionState => {
       const sessionId = ctx.sessionManager.getSessionId();
       let state = states.get(sessionId);
@@ -309,6 +313,9 @@ export function createCustomizedCompaction(options: CustomizedCompactionOptions 
         request: (model, context, requestOptions) =>
           ctx.modelRegistry.streamSimple(model, context, requestOptions).result(),
         notify: (message) => diagnose(ctx, message, "warning"),
+        logSummaryFailure: createSummaryFailureLogger(
+          summaryFailureLogPath(resolveConfigPath()),
+        ),
       });
     };
 
@@ -471,7 +478,7 @@ export function createCustomizedCompaction(options: CustomizedCompactionOptions 
       const state = freshState();
       states.set(sessionId, state);
 
-      const configPath = options.configPath ?? join(getAgentDir(), "pi-customized-compaction", "settings.json");
+      const configPath = resolveConfigPath();
       try {
         const example = await ensureExampleSettings(configPath);
         if (example.error) {

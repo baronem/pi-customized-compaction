@@ -36,6 +36,20 @@ export type SummarizationRequest = (
   options: SummarizationRequestOptions,
 ) => Promise<AssistantMessage>;
 
+export interface SummaryFailureLogEntry {
+  timestamp: string;
+  model: string;
+  thinkingLevel: ModelThinkingLevel;
+  cause: string;
+  status?: number;
+  providerCode?: string;
+  requestId?: string;
+}
+
+export type SummaryFailureLogger = (
+  entry: SummaryFailureLogEntry,
+) => void | Promise<void>;
+
 export interface SummarizeCompactionInput {
   prepared: PreparedCompaction;
   current: SummarizationSelection;
@@ -45,6 +59,7 @@ export interface SummarizeCompactionInput {
   signal?: AbortSignal;
   request: SummarizationRequest;
   notify: (message: string) => void;
+  logSummaryFailure?: SummaryFailureLogger;
 }
 
 type AttemptResult =
@@ -209,6 +224,204 @@ export function sanitizeFailureCause(error: unknown): string {
   return causeFromMessage(message) ?? "provider request failed";
 }
 
+const PROVIDER_CODE_KEYS = ["providerCode", "errorCode", "error_code", "code"] as const;
+const REQUEST_ID_KEYS = ["requestId", "request_id", "requestID", "xRequestId"] as const;
+const REQUEST_ID_HEADER_KEYS = [
+  "x-request-id",
+  "request-id",
+  "x-requestid",
+  "requestid",
+] as const;
+const SAFE_TOKEN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SUSPICIOUS_TOKEN_PATTERN =
+  /^sk-|secret|bearer|authorization|password|credential/i;
+
+type MetadataRecord = Record<string, unknown>;
+
+interface FailureMetadata {
+  cause: string;
+  status?: number;
+  providerCode?: string;
+  requestId?: string;
+}
+
+type FailureFields = Omit<FailureMetadata, "cause">;
+
+function asRecord(value: unknown): MetadataRecord | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as MetadataRecord)
+    : undefined;
+}
+
+function safeIdentifier(value: unknown, maxLength: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLength) return undefined;
+  if (!SAFE_TOKEN_PATTERN.test(trimmed)) return undefined;
+  if (SUSPICIOUS_TOKEN_PATTERN.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function httpStatus(record: MetadataRecord | undefined): number | undefined {
+  if (!record) return undefined;
+  for (const key of ["status", "statusCode"] as const) {
+    const value = record[key];
+    if (
+      typeof value === "number" &&
+      Number.isInteger(value) &&
+      value >= 400 &&
+      value <= 599
+    ) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function identifier(
+  record: MetadataRecord | undefined,
+  keys: readonly string[],
+  maxLength: number,
+): string | undefined {
+  if (!record) return undefined;
+  for (const key of keys) {
+    const found = safeIdentifier(record[key], maxLength);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function requestIdFromHeaders(record: MetadataRecord | undefined): string | undefined {
+  const headers = asRecord(record?.headers);
+  if (!headers) return undefined;
+  for (const [key, value] of Object.entries(headers)) {
+    if (!(REQUEST_ID_HEADER_KEYS as readonly string[]).includes(key.toLowerCase())) continue;
+    const found = safeIdentifier(value, 128);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function metadataFromRecord(record: MetadataRecord | undefined): FailureFields {
+  if (!record) return {};
+  const nestedError = asRecord(record.error);
+  const status = httpStatus(record) ?? httpStatus(nestedError);
+  const providerCode =
+    identifier(record, PROVIDER_CODE_KEYS, 64) ??
+    identifier(nestedError, PROVIDER_CODE_KEYS, 64);
+  const requestId =
+    identifier(record, REQUEST_ID_KEYS, 128) ??
+    identifier(nestedError, REQUEST_ID_KEYS, 128) ??
+    requestIdFromHeaders(record) ??
+    requestIdFromHeaders(nestedError);
+  return {
+    ...(status !== undefined ? { status } : {}),
+    ...(providerCode ? { providerCode } : {}),
+    ...(requestId ? { requestId } : {}),
+  };
+}
+
+function mergeFailureFields(...sources: FailureFields[]): FailureFields {
+  const merged: FailureFields = {};
+  for (const source of sources) {
+    merged.status ??= source.status;
+    merged.providerCode ??= source.providerCode;
+    merged.requestId ??= source.requestId;
+  }
+  return merged;
+}
+
+function metadataFromThrownError(error: unknown): FailureFields {
+  const record = asRecord(error);
+  if (!record) return {};
+  return mergeFailureFields(
+    metadataFromRecord(record),
+    metadataFromRecord(asRecord(record.response)),
+    metadataFromRecord(asRecord(record.error)),
+    metadataFromRecord(asRecord(record.cause)),
+  );
+}
+
+function metadataFromDiagnostics(
+  diagnostics: AssistantMessage["diagnostics"],
+): FailureFields {
+  let merged: FailureFields = {};
+  for (const diagnostic of diagnostics ?? []) {
+    merged = mergeFailureFields(
+      merged,
+      metadataFromRecord(asRecord(diagnostic.details)),
+    );
+  }
+  return merged;
+}
+
+function parseJsonRecord(text: string): MetadataRecord | undefined {
+  try {
+    return asRecord(JSON.parse(text) as unknown);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Read metadata only from a complete JSON object, or from Pi's formatted
+ * `<provider> API error (<status>): <body>` envelope. Arbitrary error text
+ * is never scanned for codes or request IDs.
+ */
+function metadataFromMessage(message: string): FailureFields {
+  const trimmed = message.trim();
+  const parsed = parseJsonRecord(trimmed);
+  if (parsed) return metadataFromRecord(parsed);
+
+  const match = /^.+ API error \(([45]\d{2})\):\s*([\s\S]*)$/.exec(trimmed);
+  if (!match?.[1]) return {};
+  const body = match[2] ? parseJsonRecord(match[2].trim()) : undefined;
+  return {
+    ...(body ? metadataFromRecord(body) : {}),
+    status: Number(match[1]),
+  };
+}
+
+
+
+function failureMetadata(
+  source: unknown,
+  cause: string,
+  diagnostics?: AssistantMessage["diagnostics"],
+): FailureMetadata {
+  const message = typeof source === "string" ? source : rawCause(source);
+  return {
+    cause,
+    ...mergeFailureFields(
+      metadataFromDiagnostics(diagnostics),
+      metadataFromThrownError(source),
+      metadataFromMessage(message),
+    ),
+  };
+}
+
+async function recordSummaryFailure(
+  logger: SummaryFailureLogger | undefined,
+  selection: SummarizationSelection,
+  metadata: FailureMetadata,
+): Promise<void> {
+  if (!logger) return;
+  const entry: SummaryFailureLogEntry = {
+    timestamp: new Date().toISOString(),
+    model: modelLabel(selection.model),
+    thinkingLevel: selection.level,
+    cause: metadata.cause,
+    ...(metadata.status !== undefined ? { status: metadata.status } : {}),
+    ...(metadata.providerCode ? { providerCode: metadata.providerCode } : {}),
+    ...(metadata.requestId ? { requestId: metadata.requestId } : {}),
+  };
+  try {
+    await logger(entry);
+  } catch {
+    // Logging is best-effort: never let it change fallback or the result.
+  }
+}
+
 function textFromResponse(response: AssistantMessage): string {
   if (!Array.isArray(response.content)) return "";
   return response.content
@@ -239,8 +452,13 @@ async function executeAttempt(
   selection: SummarizationSelection,
   promptText: string,
   request: SummarizationRequest,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  logSummaryFailure?: SummaryFailureLogger,
 ): Promise<AttemptResult> {
+  const fail = async (metadata: FailureMetadata): Promise<AttemptResult> => {
+    await recordSummaryFailure(logSummaryFailure, selection, metadata);
+    return { kind: "failed", cause: metadata.cause };
+  };
   if (signal?.aborted) return { kind: "cancelled" };
 
   let response: AssistantMessage;
@@ -252,44 +470,33 @@ async function executeAttempt(
     );
   } catch (error) {
     if (signal?.aborted || isAbortError(error)) return { kind: "cancelled" };
-    return {
-      kind: "failed",
-      cause: sanitizeFailureCause(error),
-    };
+    const cause = sanitizeFailureCause(error);
+    return fail(failureMetadata(error, cause));
   }
 
   if (signal?.aborted || response.stopReason === "aborted") {
     return { kind: "cancelled" };
   }
   if (response.stopReason === "error") {
-    return {
-      kind: "failed",
-      cause: sanitizeFailureCause(response.errorMessage ?? ""),
-    };
+    const source = response.errorMessage ?? "";
+    return fail(
+      failureMetadata(source, sanitizeFailureCause(source), response.diagnostics),
+    );
   }
   if (response.stopReason === "length") {
-    return {
-      kind: "failed",
-      cause: "generation hit the output token limit",
-    };
+    return fail({ cause: "generation hit the output token limit" });
   }
   if (
     response.stopReason === "toolUse" ||
     (Array.isArray(response.content) &&
       response.content.some((block) => block && block.type === "toolCall"))
   ) {
-    return {
-      kind: "failed",
-      cause: "response attempted to call a tool",
-    };
+    return fail({ cause: "response attempted to call a tool" });
   }
 
   const text = textFromResponse(response);
   if (!text) {
-    return {
-      kind: "failed",
-      cause: "response contained no summary text",
-    };
+    return fail({ cause: "response contained no summary text" });
   }
 
   const usage = response.usage;
@@ -408,6 +615,7 @@ export async function summarizeCompaction(
       promptText,
       input.request,
       input.signal,
+      input.logSummaryFailure,
     );
 
     if (result.kind === "cancelled") return null;
@@ -437,6 +645,7 @@ export async function summarizeCompaction(
         promptText,
         input.request,
         input.signal,
+        input.logSummaryFailure,
       );
       if (result.kind === "cancelled") return null;
       if (result.kind === "failed") {

@@ -17,6 +17,7 @@ import {
   type SummarizationRequestOptions,
   type SummarizationSelection,
   type SummarizeCompactionInput,
+  type SummaryFailureLogEntry,
 } from "../src/summarize.ts";
 import { SUMMARY_SYSTEM_PROMPT } from "../src/prompts.ts";
 
@@ -381,6 +382,290 @@ test("dedicated provider failure notifies with classified cause before current d
   assert.equal(fake.events[0], "request:test/cheap@low");
   assert.ok(fake.events[1].startsWith("notify:Compaction: test/cheap failed"));
   assert.equal(fake.events[2], "request:test/large@high");
+});
+
+test("failed attempts log sanitized metadata before fallback", async () => {
+  const dedicatedModel = makeModel("test", "cheap", 500000, true);
+  const currentModel = makeModel("test", "large", 1000000, true);
+  const entries: SummaryFailureLogEntry[] = [];
+  const events: string[] = [];
+  const fake = harness((callIndex, model) => {
+    events.push(`request:${model.provider}/${model.id}`);
+    if (callIndex === 0) {
+      throw Object.assign(
+        new Error(
+          "upstream exploded Authorization: Bearer super-secret-token <conversation>OLDER SECRET PROMPT</conversation>",
+        ),
+        {
+          status: 429,
+          code: "rate_limit_exceeded",
+          requestId: "req_123-ABC",
+          headers: { "x-request-id": "header-secret-value" },
+        },
+      );
+    }
+    return textResponse(model, "Fallback current summary");
+  });
+
+  const result = await summarizeCompaction(
+    inputFor(
+      makePrepared(),
+      { model: currentModel, level: "high" },
+      fake,
+      {
+        dedicated: { model: dedicatedModel, level: "low" },
+        summaryWindowNeeded: 385000,
+        logSummaryFailure: (entry) => {
+          entries.push(entry);
+          events.push(`log:${entry.model}`);
+        },
+      },
+    ),
+  );
+
+  assert.ok(result);
+  assert.equal(fake.calls.length, 2);
+  assert.equal(entries.length, 1);
+  const [entry] = entries;
+  assert.ok(entry);
+  assert.equal(Number.isNaN(Date.parse(entry.timestamp)), false);
+  assert.equal(entry.model, "test/cheap");
+  assert.equal(entry.thinkingLevel, "low");
+  assert.equal(entry.cause, "provider rate limit exceeded (HTTP 429)");
+  assert.equal(entry.status, 429);
+  assert.equal(entry.providerCode, "rate_limit_exceeded");
+  assert.equal(entry.requestId, "req_123-ABC");
+  assert.deepEqual(Object.keys(entry), [
+    "timestamp",
+    "model",
+    "thinkingLevel",
+    "cause",
+    "status",
+    "providerCode",
+    "requestId",
+  ]);
+  const serialized = JSON.stringify(entry);
+  assert.equal(serialized.includes("super-secret-token"), false);
+  assert.equal(serialized.includes("OLDER SECRET PROMPT"), false);
+  assert.equal(serialized.includes("header-secret-value"), false);
+  assert.equal(serialized.includes("upstream exploded"), false);
+  assert.deepEqual(events, [
+    "request:test/cheap",
+    "log:test/cheap",
+    "request:test/large",
+  ]);
+});
+
+test("returned summary failures log Pi diagnostic metadata", async () => {
+  const currentModel = makeModel("test", "large", 1000000, true);
+  const entries: SummaryFailureLogEntry[] = [];
+  const fake = harness((_index, model) =>
+    assistantResponse(model, [], {
+      stopReason: "error",
+      errorMessage: "provider exploded with OLDER SECRET PROMPT",
+      diagnostics: [
+        {
+          type: "bedrock_response_failure",
+          timestamp: 123,
+          details: {
+            status: 429,
+            errorCode: "ThrottlingException",
+            requestId: "bedrock-req-123",
+            body: "SECRET RESPONSE BODY",
+          },
+        },
+      ],
+    }),
+  );
+
+  await assert.rejects(() =>
+    summarizeCompaction(
+      inputFor(makePrepared(), { model: currentModel, level: "high" }, fake, {
+        logSummaryFailure: (entry) => {
+          entries.push(entry);
+        },
+      }),
+    ),
+  );
+
+  assert.equal(entries.length, 1);
+  const [entry] = entries;
+  assert.ok(entry);
+  assert.equal(entry.model, "test/large");
+  assert.equal(entry.thinkingLevel, "high");
+  assert.equal(entry.cause, "provider request failed");
+  assert.equal(entry.status, 429);
+  assert.equal(entry.providerCode, "ThrottlingException");
+  assert.equal(entry.requestId, "bedrock-req-123");
+  const serialized = JSON.stringify(entry);
+  assert.equal(serialized.includes("SECRET RESPONSE BODY"), false);
+  assert.equal(serialized.includes("OLDER SECRET PROMPT"), false);
+});
+
+test("returned summary failures log known fields from Pi's formatted JSON envelope", async () => {
+  const currentModel = makeModel("test", "large", 1000000, true);
+  const entries: SummaryFailureLogEntry[] = [];
+  const rawError = `test API error (400): ${JSON.stringify({
+    error: {
+      code: "context_length_exceeded",
+      request_id: "req_returned_1",
+      message: "sk-secret-value OLDER SECRET PROMPT",
+    },
+  })}`;
+  const fake = harness((_index, model) =>
+    assistantResponse(model, [], {
+      stopReason: "error",
+      errorMessage: rawError,
+    }),
+  );
+
+  await assert.rejects(() =>
+    summarizeCompaction(
+      inputFor(makePrepared(), { model: currentModel, level: "high" }, fake, {
+        logSummaryFailure: (entry) => {
+          entries.push(entry);
+        },
+      }),
+    ),
+  );
+
+  assert.equal(entries.length, 1);
+  const [entry] = entries;
+  assert.ok(entry);
+  assert.equal(entry.model, "test/large");
+  assert.equal(entry.thinkingLevel, "high");
+  assert.equal(entry.cause, "request exceeds the provider context window");
+  assert.equal(entry.status, 400);
+  assert.equal(entry.providerCode, "context_length_exceeded");
+  assert.equal(entry.requestId, "req_returned_1");
+  const serialized = JSON.stringify(entry);
+  assert.equal(serialized.includes("sk-secret-value"), false);
+  assert.equal(serialized.includes("OLDER SECRET PROMPT"), false);
+});
+
+test("unstructured prompt-like request IDs and codes are not logged", async () => {
+  const currentModel = makeModel("test", "large", 1000000, true);
+  const entries: SummaryFailureLogEntry[] = [];
+  const fake = harness(() => {
+    throw new Error(
+      "provider failed request_id=req_prompt_leak code=code_prompt_leak OLDER SECRET PROMPT",
+    );
+  });
+
+  await assert.rejects(() =>
+    summarizeCompaction(
+      inputFor(makePrepared(), { model: currentModel, level: "high" }, fake, {
+        logSummaryFailure: (entry) => {
+          entries.push(entry);
+        },
+      }),
+    ),
+  );
+
+  assert.equal(entries.length, 1);
+  const [entry] = entries;
+  assert.ok(entry);
+  assert.deepEqual(Object.keys(entry), [
+    "timestamp",
+    "model",
+    "thinkingLevel",
+    "cause",
+  ]);
+  const serialized = JSON.stringify(entry);
+  assert.equal(serialized.includes("req_prompt_leak"), false);
+  assert.equal(serialized.includes("code_prompt_leak"), false);
+  assert.equal(serialized.includes("OLDER SECRET PROMPT"), false);
+});
+
+test("failure logging errors do not prevent dedicated fallback", async () => {
+  const dedicatedModel = makeModel("test", "cheap", 500000, true);
+  const currentModel = makeModel("test", "large", 1000000, true);
+  const fake = harness((callIndex, model) => {
+    if (callIndex === 0) {
+      throw Object.assign(new Error("dedicated unavailable"), {
+        status: 503,
+        code: "provider_unavailable",
+      });
+    }
+    return textResponse(model, "Fallback after logging failure");
+  });
+
+  const syncFailure = await summarizeCompaction(
+    inputFor(
+      makePrepared(),
+      { model: currentModel, level: "high" },
+      fake,
+      {
+        dedicated: { model: dedicatedModel, level: "low" },
+        summaryWindowNeeded: 385000,
+        logSummaryFailure: () => {
+          throw new Error("log exploded");
+        },
+      },
+    ),
+  );
+  assert.ok(syncFailure);
+  assert.equal(syncFailure.summary.startsWith("Fallback after logging failure"), true);
+
+  const secondFake = harness((callIndex, model) => {
+    if (callIndex === 0) throw new Error("dedicated unavailable again");
+    return textResponse(model, "Fallback after rejected log promise");
+  });
+  const rejectedFailure = await summarizeCompaction(
+    inputFor(
+      makePrepared(),
+      { model: currentModel, level: "high" },
+      secondFake,
+      {
+        dedicated: { model: dedicatedModel, level: "low" },
+        summaryWindowNeeded: 385000,
+        logSummaryFailure: async () => {
+          throw new Error("async log exploded");
+        },
+      },
+    ),
+  );
+  assert.ok(rejectedFailure);
+  assert.equal(rejectedFailure.summary.startsWith("Fallback after rejected log promise"), true);
+  assert.equal(fake.calls.length, 2);
+  assert.equal(secondFake.calls.length, 2);
+  assert.equal(fake.notifications.length, 1);
+  assert.equal(secondFake.notifications.length, 1);
+});
+
+test("capacity skip and cancellation do not create summary failure log entries", async () => {
+  const dedicatedModel = makeModel("test", "cheap", 200000, true);
+  const currentModel = makeModel("test", "large", 400000, true);
+  const entries: SummaryFailureLogEntry[] = [];
+  const logSummaryFailure = (entry: SummaryFailureLogEntry): void => {
+    entries.push(entry);
+  };
+  const capacityFake = harness((_index, model) =>
+    textResponse(model, "Current model summary"),
+  );
+  const capacityResult = await summarizeCompaction(
+    inputFor(makePrepared(), { model: currentModel, level: "high" }, capacityFake, {
+      dedicated: { model: dedicatedModel, level: "low" },
+      summaryWindowNeeded: 385000,
+      logSummaryFailure,
+    }),
+  );
+  assert.ok(capacityResult);
+  assert.deepEqual(entries, []);
+
+  const controller = new AbortController();
+  controller.abort();
+  const cancelledFake = harness(() => {
+    throw new Error("request must not be logged as a provider failure");
+  });
+  const cancelled = await summarizeCompaction(
+    inputFor(makePrepared(), { model: currentModel, level: "high" }, cancelledFake, {
+      signal: controller.signal,
+      logSummaryFailure,
+    }),
+  );
+  assert.equal(cancelled, null);
+  assert.deepEqual(entries, []);
 });
 
 test("failure causes are classified into fixed actionable phrases", () => {
