@@ -1,6 +1,6 @@
 # pi-customized-compaction
 
-A Pi extension (target: **Pi 1.12.0**) that replaces Pi's fixed per-model compaction budgets with **context-window bands**: small windows, mid-size windows, and large windows each get their own reserve fraction and recent-history budget, without maintaining a per-model list.
+A Pi extension (target: **Pi 1.12.0**) that replaces Pi's fixed per-model compaction budgets with **context-window bands**. Each band sets how much context models can use before compaction and how much recent history to keep, without maintaining a per-model list.
 
 It also produces a handoff summary that explicitly preserves what you corrected during the conversation — reactive steering, not just objective facts — and can optionally route summarization to a dedicated, cheaper model, warning you before it falls back to the current model.
 
@@ -36,18 +36,13 @@ At session start (including `/reload`), the extension creates the settings direc
 {
   "contextWindowBands": [
     {
-      "fromContextTokens": 0,
-      "reserve": { "fraction": 0.33, "capTokens": 50000 },
+      "upToContextTokens": 200000,
+      "compactAt": { "fractionOfWindow": 0.80, "maxUsedTokens": 150000 },
       "keepRecentTokens": 25000
     },
     {
-      "fromContextTokens": 200000,
-      "reserve": { "fraction": 0.20, "capTokens": 150000 },
-      "keepRecentTokens": 40000
-    },
-    {
-      "fromContextTokens": 500000,
-      "reserve": { "fraction": 0.50, "capTokens": 600000 },
+      "upToContextTokens": "infinite",
+      "compactAt": { "fractionOfWindow": 0.80, "maxUsedTokens": 400000 },
       "keepRecentTokens": 50000
     }
   ],
@@ -58,20 +53,19 @@ At session start (including `/reload`), the extension creates the settings direc
 The generated example is not active until you copy it to `settings.json`. There is exactly one active policy file, and it is validated strictly:
 
 - Both top-level fields are required; unknown keys are rejected.
-- `contextWindowBands` must be non-empty. The first `fromContextTokens` must be `0`, and floors must strictly increase (they are not sorted for you).
-- Token values are non-negative safe integers; `fraction` is a number in `[0, 1]`.
+- `contextWindowBands` must be non-empty. Numeric `upToContextTokens` ceilings are inclusive positive safe integers and must strictly increase (they are not sorted for you). The last band must use `"infinite"` and may be the sole band; no earlier band may use it.
+- `maxUsedTokens` and `keepRecentTokens` are non-negative safe integers; `fractionOfWindow` is a number in `[0, 1]`.
 - There are **no defaults**. A missing or invalid `settings.json` is an error: the extension reports the file and field, points to `settings.example.json` when missing, and makes no summary requests. Example-write failures are reported separately and do not block a readable valid `settings.json`. Invalid policy cancels the manual `/compact` hook (so Pi's native summarizer does not run in its place). It does not change Pi's automatic-compaction setting: native automatic compaction remains governed by the host `compaction.enabled` value described below.
 
-Band selection uses the current model's advertised context window `W`: the active band is the last one whose `fromContextTokens <= W`. From there:
+Band selection uses the current model's advertised context window `W`: the active band is the first one whose `upToContextTokens` is `"infinite"` or at least `W`. A model whose window exactly equals a numeric ceiling belongs to that band. From there:
 
 ```text
-requestedReserve     = min(W * fraction, capTokens)
-effectiveReserve     = clamp(requestedReserve, 0.10 * W, 0.90 * W)
-compactionThreshold  = W - effectiveReserve
-effectiveKeep        = min(keepRecentTokens, floor(0.50 * W))
+compactAtUsedTokens   = min(W * fractionOfWindow, maxUsedTokens)
+compactionThreshold   = min(compactAtUsedTokens, 0.90 * W)
+effectiveKeep         = min(keepRecentTokens, floor(0.50 * W))
 ```
 
-So the reserve is never below 10% or above 90% of the window, and retention never exceeds half the window (e.g. a 20k-token model keeps at most 10k recent tokens, whatever the band says). A threshold crossing is an opportunity to compact, not an instruction to shrink: if nothing falls outside the keep budget, compaction is a no-op.
+Both `compactAt` values describe used context, and whichever comes first wins. The automatic check uses this threshold, which is never above 90% of the advertised window. There is no 10% minimum: the threshold is never raised above `maxUsedTokens`. Retention is unchanged and never exceeds half the window (e.g. a 20k-token model keeps at most 10k recent tokens, whatever the band says). A threshold crossing is an opportunity to compact, not an instruction to shrink: if nothing falls outside the keep budget, compaction is a no-op.
 
 ### Which model writes the summary?
 

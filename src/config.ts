@@ -4,14 +4,14 @@ import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/compat";
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ModelRegistry } from "@earendil-works/pi-coding-agent";
 
-export interface ReserveConfig {
-  fraction: number;
-  capTokens: number;
+export interface CompactAtConfig {
+  fractionOfWindow: number;
+  maxUsedTokens: number;
 }
 
 export interface ContextWindowBand {
-  fromContextTokens: number;
-  reserve: ReserveConfig;
+  upToContextTokens: number | "infinite";
+  compactAt: CompactAtConfig;
   keepRecentTokens: number;
 }
 
@@ -29,8 +29,8 @@ export type HostSettings = ReturnType<ExtensionAPI["getSettings"]>;
 type UnknownRecord = Record<string, unknown>;
 
 const TOP_LEVEL_KEYS = ["contextWindowBands", "summary"] as const;
-const BAND_KEYS = ["fromContextTokens", "reserve", "keepRecentTokens"] as const;
-const RESERVE_KEYS = ["fraction", "capTokens"] as const;
+const BAND_KEYS = ["upToContextTokens", "compactAt", "keepRecentTokens"] as const;
+const COMPACT_AT_KEYS = ["fractionOfWindow", "maxUsedTokens"] as const;
 const SUMMARY_KEYS = ["model", "thinkingLevel"] as const;
 
 export const EXAMPLE_SETTINGS_FILENAME = "settings.example.json";
@@ -39,18 +39,13 @@ export const EXAMPLE_SETTINGS_FILENAME = "settings.example.json";
 export const EXAMPLE_SETTINGS = {
   contextWindowBands: [
     {
-      fromContextTokens: 0,
-      reserve: { fraction: 0.33, capTokens: 50000 },
+      upToContextTokens: 200000,
+      compactAt: { fractionOfWindow: 0.8, maxUsedTokens: 150000 },
       keepRecentTokens: 25000,
     },
     {
-      fromContextTokens: 200000,
-      reserve: { fraction: 0.2, capTokens: 150000 },
-      keepRecentTokens: 40000,
-    },
-    {
-      fromContextTokens: 500000,
-      reserve: { fraction: 0.5, capTokens: 600000 },
+      upToContextTokens: "infinite",
+      compactAt: { fractionOfWindow: 0.8, maxUsedTokens: 400000 },
       keepRecentTokens: 50000,
     },
   ],
@@ -98,6 +93,17 @@ function nonNegativeSafeInteger(value: unknown, fieldPath: string, path: string)
   return value;
 }
 
+function parseCeiling(value: unknown, fieldPath: string, path: string): number | "infinite" {
+  if (value === "infinite") return value;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw invalid(
+      path,
+      `${fieldPath}: expected a positive safe integer or "infinite", got ${String(value)}`,
+    );
+  }
+  return value;
+}
+
 function parseBand(value: unknown, index: number, path: string): ContextWindowBand {
   const bandPath = `contextWindowBands[${index}]`;
   if (!isRecord(value)) {
@@ -105,34 +111,39 @@ function parseBand(value: unknown, index: number, path: string): ContextWindowBa
   }
   checkKeys(value, BAND_KEYS, bandPath, path);
 
-  const fromContextTokens = nonNegativeSafeInteger(
-    requireField(value, "fromContextTokens", `${bandPath}.fromContextTokens`, path),
-    `${bandPath}.fromContextTokens`,
+  const upToContextTokens = parseCeiling(
+    requireField(value, "upToContextTokens", `${bandPath}.upToContextTokens`, path),
+    `${bandPath}.upToContextTokens`,
     path,
   );
 
-  const reserveValue = requireField(value, "reserve", `${bandPath}.reserve`, path);
-  if (!isRecord(reserveValue)) {
-    throw invalid(path, `${bandPath}.reserve: expected an object`);
+  const compactAtValue = requireField(value, "compactAt", `${bandPath}.compactAt`, path);
+  if (!isRecord(compactAtValue)) {
+    throw invalid(path, `${bandPath}.compactAt: expected an object`);
   }
-  checkKeys(reserveValue, RESERVE_KEYS, `${bandPath}.reserve`, path);
+  checkKeys(compactAtValue, COMPACT_AT_KEYS, `${bandPath}.compactAt`, path);
 
-  const fraction = requireField(
-    reserveValue,
-    "fraction",
-    `${bandPath}.reserve.fraction`,
+  const fractionOfWindow = requireField(
+    compactAtValue,
+    "fractionOfWindow",
+    `${bandPath}.compactAt.fractionOfWindow`,
     path,
   );
-  if (typeof fraction !== "number" || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) {
+  if (
+    typeof fractionOfWindow !== "number" ||
+    !Number.isFinite(fractionOfWindow) ||
+    fractionOfWindow < 0 ||
+    fractionOfWindow > 1
+  ) {
     throw invalid(
       path,
-      `${bandPath}.reserve.fraction: expected a finite number in [0, 1], got ${String(fraction)}`,
+      `${bandPath}.compactAt.fractionOfWindow: expected a finite number in [0, 1], got ${String(fractionOfWindow)}`,
     );
   }
 
-  const capTokens = nonNegativeSafeInteger(
-    requireField(reserveValue, "capTokens", `${bandPath}.reserve.capTokens`, path),
-    `${bandPath}.reserve.capTokens`,
+  const maxUsedTokens = nonNegativeSafeInteger(
+    requireField(compactAtValue, "maxUsedTokens", `${bandPath}.compactAt.maxUsedTokens`, path),
+    `${bandPath}.compactAt.maxUsedTokens`,
     path,
   );
 
@@ -143,8 +154,8 @@ function parseBand(value: unknown, index: number, path: string): ContextWindowBa
   );
 
   return {
-    fromContextTokens,
-    reserve: { fraction, capTokens },
+    upToContextTokens,
+    compactAt: { fractionOfWindow, maxUsedTokens },
     keepRecentTokens,
   };
 }
@@ -272,14 +283,30 @@ export function parseConfig(raw: unknown, registry: ModelRegistry, path = "pi-cu
   const contextWindowBands = bandsValue.map((band, index) => parseBand(band, index, path));
   for (let index = 0; index < contextWindowBands.length; index++) {
     const band = contextWindowBands[index];
-    if (index === 0 && band.fromContextTokens !== 0) {
-      throw invalid(path, "contextWindowBands[0].fromContextTokens must be 0");
+    const isLast = index === contextWindowBands.length - 1;
+    if (band.upToContextTokens === "infinite") {
+      if (!isLast) {
+        throw invalid(
+          path,
+          `contextWindowBands[${index}].upToContextTokens must be "infinite" only on the last band`,
+        );
+      }
+      continue;
     }
-    if (index > 0 && band.fromContextTokens <= contextWindowBands[index - 1].fromContextTokens) {
+    if (isLast) {
       throw invalid(
         path,
-        `contextWindowBands[${index}].fromContextTokens must be strictly greater than the previous floor`,
+        `contextWindowBands[${index}].upToContextTokens must be "infinite" on the last band`,
       );
+    }
+    if (index > 0) {
+      const previous = contextWindowBands[index - 1].upToContextTokens;
+      if (typeof previous === "number" && band.upToContextTokens <= previous) {
+        throw invalid(
+          path,
+          `contextWindowBands[${index}].upToContextTokens must be strictly greater than the previous ceiling`,
+        );
+      }
     }
   }
 

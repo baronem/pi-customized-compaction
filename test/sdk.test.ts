@@ -319,15 +319,15 @@ async function createHarness(options: {
 		await mkdir(cwd, { recursive: true });
 		await mkdir(agentDir, { recursive: true });
 
-		// 1,000-token window: 20% reserve capped at 200 -> trigger at 800; keep 100.
+		// 1,000-token window: compact at 80% full or 800 used tokens -> trigger at 800; keep 100.
 		const configPath = join(agentDir, "customized-compaction.json");
 		await writeFile(
 			configPath,
 			JSON.stringify({
 				contextWindowBands: [
 					{
-						fromContextTokens: 0,
-						reserve: { fraction: 0.2, capTokens: 200 },
+						upToContextTokens: "infinite",
+						compactAt: { fractionOfWindow: 0.8, maxUsedTokens: 800 },
 						keepRecentTokens: 100,
 					},
 				],

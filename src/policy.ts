@@ -1,15 +1,19 @@
 import type { ContextWindowBand } from "./config.ts";
 
 export interface CompactionPolicy {
-  effectiveReserve: number;
   compactionThreshold: number;
   effectiveKeep: number;
   summaryWindowNeeded: number;
 }
 
 /**
- * Select the highest band whose floor fits the model window and derive the
+ * Select the first band whose ceiling covers the model window and derive the
  * numeric trigger, retention, and summary capacity requirement.
+ *
+ * The threshold compares **used** context against three limits, earliest wins:
+ * the configured fraction of the window, the configured maximum used tokens,
+ * and a built-in 90%-of-window backstop. There is no lower floor: a small
+ * `maxUsedTokens` is a true cap.
  */
 export function derivePolicy(
   bands: readonly ContextWindowBand[],
@@ -19,26 +23,17 @@ export function derivePolicy(
     return null;
   }
 
-  let selected = bands[0];
-  let found = false;
-  for (const band of bands) {
-    if (band.fromContextTokens <= window) {
-      selected = band;
-      found = true;
-    }
-  }
-  if (!found) return null;
+  const selected = bands.find(
+    (band) => band.upToContextTokens === "infinite" || window <= band.upToContextTokens,
+  );
+  if (!selected) return null;
 
-  const requestedReserve = Math.min(
-    window * selected.reserve.fraction,
-    selected.reserve.capTokens,
+  const compactionThreshold = Math.min(
+    window * selected.compactAt.fractionOfWindow,
+    selected.compactAt.maxUsedTokens,
+    0.9 * window,
   );
-  const effectiveReserve = Math.min(
-    Math.max(requestedReserve, 0.10 * window),
-    0.90 * window,
-  );
-  const compactionThreshold = window - effectiveReserve;
-  const effectiveKeep = Math.min(selected.keepRecentTokens, Math.floor(0.50 * window));
+  const effectiveKeep = Math.min(selected.keepRecentTokens, Math.floor(0.5 * window));
   // 1.10 in decimal: multiply before dividing so exact decimal results do not
   // gain a spurious token from binary floating-point representation (e.g. 1.1).
   const summaryWindowNeeded = Math.ceil(
@@ -46,7 +41,6 @@ export function derivePolicy(
   );
 
   return {
-    effectiveReserve,
     compactionThreshold,
     effectiveKeep,
     summaryWindowNeeded,

@@ -18,18 +18,13 @@ import { ensureExampleSettings, exampleSettingsPath } from "../src/config.ts";
 const EXPECTED_EXAMPLE = {
   contextWindowBands: [
     {
-      fromContextTokens: 0,
-      reserve: { fraction: 0.33, capTokens: 50000 },
+      upToContextTokens: 200000,
+      compactAt: { fractionOfWindow: 0.8, maxUsedTokens: 150000 },
       keepRecentTokens: 25000,
     },
     {
-      fromContextTokens: 200000,
-      reserve: { fraction: 0.2, capTokens: 150000 },
-      keepRecentTokens: 40000,
-    },
-    {
-      fromContextTokens: 500000,
-      reserve: { fraction: 0.5, capTokens: 600000 },
+      upToContextTokens: "infinite",
+      compactAt: { fractionOfWindow: 0.8, maxUsedTokens: 400000 },
       keepRecentTokens: 50000,
     },
   ],

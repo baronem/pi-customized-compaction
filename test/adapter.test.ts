@@ -125,8 +125,8 @@ function writePolicy(root: string): string {
     JSON.stringify({
       contextWindowBands: [
         {
-          fromContextTokens: 0,
-          reserve: { fraction: 0.2, capTokens: 200 },
+          upToContextTokens: "infinite",
+          compactAt: { fractionOfWindow: 0.8, maxUsedTokens: 800 },
           keepRecentTokens: 25,
         },
       ],
