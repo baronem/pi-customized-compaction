@@ -4,7 +4,7 @@ A Pi extension (target: **Pi 1.12.0**) that replaces Pi's fixed per-model compac
 
 It also produces a handoff summary that explicitly preserves what you corrected during the conversation — reactive steering, not just objective facts — and can optionally route summarization to a dedicated, cheaper model, warning you before it falls back to the current model.
 
-The extension owns the policy decisions (when to compact, what to keep, which model summarizes). Pi remains the session engine: it stores the compaction entries, captures the system checkpoint, and rebuilds context for the next request.
+The extension owns the policy decisions (when to compact, what to keep, which model summarizes). Pi remains the session engine: it stores the compaction entries, captures the system checkpoint, and rebuilds context for the next request. It adds no UI or commands; `/compact` remains Pi's.
 
 ## Requirements
 
@@ -13,27 +13,24 @@ The extension owns the policy decisions (when to compact, what to keep, which mo
 
 ## Installation
 
-Clone this repository into your Pi extensions directory:
-
 ```bash
-git clone https://github.com/baronem/pi-customized-compaction.git ~/.pi/agent/extensions/pi-customized-compaction
+pi install git:github.com/baronem/pi-customized-compaction
 ```
 
-On session start, the extension creates `<agent-dir>/pi-customized-compaction/settings.example.json` if absent. Copy it to `<agent-dir>/pi-customized-compaction/settings.json`, edit as needed, add the two values to Pi's own `settings.json` described below, and reload Pi (`/reload` or restart).
+`pi` installs into its configured agent directory (`<agent-dir>`, normally `~/.pi/agent`; set with `--agent-dir` or `PI_CODING_AGENT_DIR`). Setup uses two separate files:
 
-For development, run Pi with the extension loaded directly from the checkout:
+| Purpose | Location |
+| --- | --- |
+| Extension policy | `<agent-dir>/pi-customized-compaction/settings.json` — copy the generated `settings.example.json` there and edit |
+| Pi host compaction settings | `<agent-dir>/settings.json` or a trusted project's `.pi/settings.json` |
 
-```bash
-pi -e ./index.ts
-```
-
-`pi -e` explicitly loads that file; the relative imports in `index.ts` resolve within the checkout. It does **not** inherently disable Pi's normal extension/resource discovery or isolate your settings. Use it only in an isolated development profile (for example an `--agent-dir` or `PI_CODING_AGENT_DIR` scratch directory with only the synthetic policy and test-only fixtures), and do not validate it with live prompts. The repository's offline SDK tests cover loading, compaction, and recovery without launching `pi` or making model calls.
+On session start, the extension creates `<agent-dir>/pi-customized-compaction/settings.example.json` if absent. Configure both files as described below and reload Pi (`/reload` or restart).
 
 ## Configuration
 
 ### 1. Extension policy: `pi-customized-compaction/settings.json`
 
-At session start (including `/reload`), the extension creates the settings directory if needed and writes `<agent-dir>/pi-customized-compaction/settings.example.json` with this example if the file is absent (normally under `~/.pi/agent/pi-customized-compaction/`). It never overwrites an existing example and never creates or overwrites `settings.json`. Only `settings.json` is read as policy. Copy the example there, edit it, and reload:
+At session start (including `/reload`), the extension creates the settings directory if needed and writes `<agent-dir>/pi-customized-compaction/settings.example.json` with this example if the file is absent. It never overwrites an existing example and never creates or overwrites `settings.json`. Only `settings.json` is read as policy; there is one active policy file, loaded at session start, with no file watcher or environment overrides. Copy the example there, edit it, and reload:
 
 ```json
 {
@@ -106,8 +103,8 @@ In Pi's **own** global or trusted project `settings.json`, set:
 }
 ```
 
-- `enabled: false` turns off Pi's native automatic threshold checks and native overflow compaction (the manual `/compact` command still runs). The extension cannot set this for you. If it is not `false`, the extension warns at startup that native auto-compaction is still active and pauses its own automatic/overflow paths so the two never compete.
-- `keepRecentTokens: 0` is an *admission* setting only: it lets manual `/compact` (and `ctx.compact()`) hand the cut to the extension instead of exiting early. Your real retention policy comes from the bands above. If the effective value for the selected model (per-model override first, then the ordinary setting) is not `0`, the extension warns that `/compact` might exit before handing over the cut — but if the hook still fires, it compacts with your policy.
+- `enabled: false` turns off Pi's native automatic threshold checks and native overflow compaction (the manual `/compact` command still runs). The extension cannot set this for you. If it is not `false`, the extension warns at startup that native auto-compaction is still active and pauses its own automatic/overflow paths so the two never compete; manual compaction still works when admitted.
+- `keepRecentTokens: 0` is an *admission* setting only: it lets manual `/compact` (and `ctx.compact()`) hand the cut to the extension instead of exiting early. Your real retention policy comes from the bands above. If the effective value for the selected model (per-model override first, then the ordinary setting) is not `0`, the extension warns that `/compact` might exit before handing over the cut — but if the hook still fires, it compacts with your policy. A value of `0` does not bypass unrelated native exits (no model selected, invalid native settings, already-compacted tail, or genuinely nothing to summarize).
 
 Setup warnings are deduplicated per session and rechecked when the model changes. The extension never edits your settings files.
 
@@ -118,21 +115,21 @@ Setup warnings are deduplicated per session and rechecked when the model changes
 - **Overflow recovery**: if a request fails with a context-overflow error, the extension can omit the failed attempt from model context, compact once, and continue once with the repaired context. It never loops: a second overflow makes no edits and no retry, and its provider error is surfaced. The failed attempts stay in the raw transcript — only the retry's context omits the first one.
 - **Summaries** use Pi 1.12.0's structured checkpoint format, with `Preferences` and `User Steering & Corrections` sections split out so corrections you gave in response to actual assistant output are preserved with their scope, without broadening one-off fixes into standing preferences. Split turns (a single turn larger than the keep budget) use a history call followed by a prefix call and merge them; when there is no older history to summarize, they make just one prefix call (using the previous summary or `No prior history.` as the history portion).
 
-## Limits
-
-- One policy file, loaded at session start (including `/reload`). No file watcher and no environment overrides — restart or `/reload` after editing.
-- If native auto-compaction is left enabled, the extension's automatic and overflow paths stay paused (manual compaction still works when admitted).
-- `keepRecentTokens: 0` does not bypass unrelated native exits (no model selected, invalid native settings, already-compacted tail, or genuinely nothing to summarize).
-- No dashboard and no extra command: `/compact` remains Pi's.
-- Tests are fully offline (scripted fake provider); nothing here calls a real model during development.
-
 ## Development
+
+For local development, `-ne` disables Pi's discovered, configured, and built-in extensions while `-e` explicitly loads this checkout; the relative imports in `index.ts` resolve within the checkout:
+
+```bash
+pi -ne -e ./index.ts
+```
 
 ```bash
 npm install
 npm run typecheck   # tsc --noEmit
 npm test            # Node's built-in test runner, offline
 ```
+
+The test suite uses scripted fake providers and requires no credentials or real model calls.
 
 Layout:
 
