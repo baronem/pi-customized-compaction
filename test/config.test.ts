@@ -285,6 +285,8 @@ test("loadConfig reports missing files, malformed JSON, and field paths with the
       assert.match(error.message, /Unable to read customized compaction config/);
       assert.ok(error.message.includes(missing));
       assert.match(error.message, /file not found/);
+      assert.ok(error.message.includes(join(dir, "settings.example.json")));
+      assert.match(error.message, /Copy .*settings\.example\.json.*edit.*\/reload/);
       return true;
     });
 

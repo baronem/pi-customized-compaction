@@ -19,7 +19,7 @@ Clone this repository into your Pi extensions directory:
 git clone https://github.com/baronem/pi-customized-compaction.git ~/.pi/agent/extensions/pi-customized-compaction
 ```
 
-Then create the two configuration files described below (a policy file and two values in Pi's own `settings.json`) and reload Pi (`/reload` or restart).
+On session start, the extension creates `<agent-dir>/pi-customized-compaction/settings.example.json` if absent. Copy it to `<agent-dir>/pi-customized-compaction/settings.json`, edit as needed, add the two values to Pi's own `settings.json` described below, and reload Pi (`/reload` or restart).
 
 For development, run Pi with the extension loaded directly from the checkout:
 
@@ -33,7 +33,7 @@ pi -e ./index.ts
 
 ### 1. Extension policy: `pi-customized-compaction/settings.json`
 
-Create `<agent-dir>/pi-customized-compaction/settings.json` in Pi's configured agent directory (normally `~/.pi/agent/pi-customized-compaction/settings.json`):
+At session start (including `/reload`), the extension creates the settings directory if needed and writes `<agent-dir>/pi-customized-compaction/settings.example.json` with this example if the file is absent (normally under `~/.pi/agent/pi-customized-compaction/`). It never overwrites an existing example and never creates or overwrites `settings.json`. Only `settings.json` is read as policy. Copy the example there, edit it, and reload:
 
 ```json
 {
@@ -58,12 +58,12 @@ Create `<agent-dir>/pi-customized-compaction/settings.json` in Pi's configured a
 }
 ```
 
-This example is illustrative — it is **not** installed for you. There is exactly one policy file, and it is validated strictly:
+The generated example is not active until you copy it to `settings.json`. There is exactly one active policy file, and it is validated strictly:
 
 - Both top-level fields are required; unknown keys are rejected.
 - `contextWindowBands` must be non-empty. The first `fromContextTokens` must be `0`, and floors must strictly increase (they are not sorted for you).
 - Token values are non-negative safe integers; `fraction` is a number in `[0, 1]`.
-- There are **no defaults**. A missing or invalid file is an error: the extension reports the file and field and makes no summary requests. Invalid policy cancels the manual `/compact` hook (so Pi's native summarizer does not run in its place). It does not change Pi's automatic-compaction setting: native automatic compaction remains governed by the host `compaction.enabled` value described below.
+- There are **no defaults**. A missing or invalid `settings.json` is an error: the extension reports the file and field, points to `settings.example.json` when missing, and makes no summary requests. Example-write failures are reported separately and do not block a readable valid `settings.json`. Invalid policy cancels the manual `/compact` hook (so Pi's native summarizer does not run in its place). It does not change Pi's automatic-compaction setting: native automatic compaction remains governed by the host `compaction.enabled` value described below.
 
 Band selection uses the current model's advertised context window `W`: the active band is the last one whose `fromContextTokens <= W`. From there:
 

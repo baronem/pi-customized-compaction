@@ -1,4 +1,5 @@
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/compat";
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ModelRegistry } from "@earendil-works/pi-coding-agent";
@@ -31,6 +32,32 @@ const TOP_LEVEL_KEYS = ["contextWindowBands", "summary"] as const;
 const BAND_KEYS = ["fromContextTokens", "reserve", "keepRecentTokens"] as const;
 const RESERVE_KEYS = ["fraction", "capTokens"] as const;
 const SUMMARY_KEYS = ["model", "thinkingLevel"] as const;
+
+export const EXAMPLE_SETTINGS_FILENAME = "settings.example.json";
+
+/** First-run template written next to the active settings file; never read as policy. */
+export const EXAMPLE_SETTINGS = {
+  contextWindowBands: [
+    {
+      fromContextTokens: 0,
+      reserve: { fraction: 0.33, capTokens: 50000 },
+      keepRecentTokens: 25000,
+    },
+    {
+      fromContextTokens: 200000,
+      reserve: { fraction: 0.2, capTokens: 150000 },
+      keepRecentTokens: 40000,
+    },
+    {
+      fromContextTokens: 500000,
+      reserve: { fraction: 0.5, capTokens: 600000 },
+      keepRecentTokens: 50000,
+    },
+  ],
+  summary: { model: "current" },
+} as const;
+
+export const EXAMPLE_SETTINGS_JSON = `${JSON.stringify(EXAMPLE_SETTINGS, null, 2)}\n`;
 
 function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -186,6 +213,44 @@ function parseSummary(value: unknown, registry: ModelRegistry, path: string): Su
   };
 }
 
+export function exampleSettingsPath(configPath: string): string {
+  return join(dirname(configPath), EXAMPLE_SETTINGS_FILENAME);
+}
+
+export interface EnsureExampleSettingsResult {
+  path: string;
+  created: boolean;
+  existing: boolean;
+  error?: string;
+}
+
+/**
+ * Ensure the settings directory exists and write the first-run example next
+ * to the active settings file if it is absent. Existing examples are never
+ * overwritten, and the active settings file is never created here.
+ */
+export async function ensureExampleSettings(configPath: string): Promise<EnsureExampleSettingsResult> {
+  const directory = dirname(configPath);
+  const path = exampleSettingsPath(configPath);
+  try {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return { path, created: false, existing: false, error: detail };
+  }
+
+  try {
+    await writeFile(path, EXAMPLE_SETTINGS_JSON, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    return { path, created: true, existing: false };
+  } catch (error) {
+    if (isRecord(error) && error.code === "EEXIST") {
+      return { path, created: false, existing: true };
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    return { path, created: false, existing: false, error: detail };
+  }
+}
+
 /**
  * Validate already-parsed configuration against the public model registry.
  * No provider requests are made.
@@ -235,7 +300,10 @@ export async function loadConfig(path: string, registry: ModelRegistry): Promise
     text = await readFile(path, "utf8");
   } catch (error) {
     if (isRecord(error) && error.code === "ENOENT") {
-      throw new Error(`Unable to read customized compaction config "${path}": file not found`);
+      const examplePath = exampleSettingsPath(path);
+      throw new Error(
+        `Unable to read customized compaction config "${path}": file not found. Copy "${examplePath}" to "${path}", edit it, then run /reload.`,
+      );
     }
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`Unable to read customized compaction config "${path}": ${detail}`);

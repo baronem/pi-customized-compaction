@@ -14,7 +14,7 @@ import type {
   TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { buildSessionProjection, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { loadConfig, nativeAutoDisabled, setupWarnings } from "./src/config.ts";
+import { ensureExampleSettings, loadConfig, nativeAutoDisabled, setupWarnings } from "./src/config.ts";
 import { derivePolicy } from "./src/policy.ts";
 import { DETAILS_KIND, prepareCompaction } from "./src/prepare.ts";
 import { summarizeCompaction } from "./src/summarize.ts";
@@ -471,7 +471,23 @@ export function createCustomizedCompaction(options: CustomizedCompactionOptions 
       const state = freshState();
       states.set(sessionId, state);
 
-      let configPath = options.configPath ?? join(getAgentDir(), "pi-customized-compaction", "settings.json");
+      const configPath = options.configPath ?? join(getAgentDir(), "pi-customized-compaction", "settings.json");
+      try {
+        const example = await ensureExampleSettings(configPath);
+        if (example.error) {
+          diagnose(
+            ctx,
+            `Could not create example customized compaction settings at ${example.path}: ${example.error}. The active policy file will still be loaded if readable.`,
+            "warning",
+          );
+        }
+      } catch (error) {
+        diagnose(
+          ctx,
+          `Could not create example customized compaction settings next to ${configPath}: ${safeErrorMessage(error)}. The active policy file will still be loaded if readable.`,
+          "warning",
+        );
+      }
       try {
         state.config = await loadConfig(configPath, ctx.modelRegistry);
         state.configError = null;
