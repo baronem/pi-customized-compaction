@@ -221,6 +221,10 @@ test("current-model success uses captured selection, no fallback notice, and cod
   assert.equal(call.prompt.startsWith("<conversation>\n"), true);
   assert.ok(call.prompt.includes("OLDER_HISTORY_MARKER"));
   assert.equal(call.options.cacheRetention, "none");
+  assert.match(
+    call.options.sessionId,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+  );
   assert.equal(call.options.reasoning, "high");
   assert.equal(call.options.signal, undefined);
   assert.deepEqual(fake.notifications, []);
@@ -361,6 +365,14 @@ test("dedicated provider failure notifies with classified cause before current d
   assert.equal(fake.calls[0].options.reasoning, "low");
   assert.equal(fake.calls[1].model, currentModel);
   assert.equal(fake.calls[1].options.reasoning, "high");
+  // Every attempt carries a fresh, valid uuidv7 sessionId with caching off,
+  // for all providers (some providers require the routing header it drives).
+  const uuidV7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  for (const call of fake.calls) {
+    assert.equal(call.options.cacheRetention, "none");
+    assert.match(call.options.sessionId, uuidV7);
+  }
+  assert.notEqual(fake.calls[0].options.sessionId, fake.calls[1].options.sessionId);
 
   assert.equal(fake.notifications.length, 1);
   const notice = fake.notifications[0];

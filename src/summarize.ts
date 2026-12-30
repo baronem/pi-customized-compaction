@@ -3,6 +3,7 @@
  * result. Provider execution and diagnostics are injected so the core can be
  * tested offline with scripted requests.
  */
+import { uuidv7 } from "@earendil-works/pi-ai";
 import type {
   Api,
   AssistantMessage,
@@ -28,6 +29,7 @@ export interface SummarizationRequestOptions {
   signal?: AbortSignal;
   reasoning?: Exclude<ModelThinkingLevel, "off">;
   cacheRetention: "none";
+  sessionId: string;
 }
 
 export type SummarizationRequest = (
@@ -440,7 +442,10 @@ function requestOptionsFor(
   selection: SummarizationSelection,
   signal?: AbortSignal,
 ): SummarizationRequestOptions {
-  const options: SummarizationRequestOptions = { cacheRetention: "none" };
+  const options: SummarizationRequestOptions = {
+    cacheRetention: "none",
+    sessionId: uuidv7(),
+  };
   if (signal) options.signal = signal;
   if (selection.model.reasoning && selection.level !== "off") {
     options.reasoning = selection.level;
