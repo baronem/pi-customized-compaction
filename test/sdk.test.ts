@@ -20,7 +20,6 @@ import {
 	type AssistantMessage,
 	type Message,
 	type Model,
-	type TranscriptContext,
 	type Usage,
 } from "@earendil-works/pi-ai";
 import {
@@ -138,11 +137,24 @@ function assistantMessage(partial: Partial<AssistantMessage>): AssistantMessage 
 	};
 }
 
-function runScripted(recorder: Recorder, model: Model<any>, context: TranscriptContext) {
+function runScripted(recorder: Recorder, model: Model<any>, context: { messages: Message[] }) {
 	const systemPrompt = getCurrentSystemPrompt(context.messages);
 	const category: Category = systemPrompt === SUMMARY_SYSTEM_PROMPT ? "summary" : "conversation";
+	const modelRef = `${model.provider}/${model.id}`;
 
-	const entry = recorder.script.shift();
+	// Record before validating the script: Pi may turn a provider exception into
+	// an ordinary error message, but an unexpected request must remain visible
+	// to the test's final assertions.
+	recorder.calls.push({
+		category,
+		modelRef,
+		texts: context.messages.map(messageText),
+		userTexts: context.messages
+			.filter((message) => message.role === "user")
+			.map(messageText),
+	});
+
+	const entry = recorder.script[0];
 	if (!entry) {
 		throw new Error(`compaction-test: unexpected ${category} request (script exhausted)`);
 	}
@@ -151,18 +163,10 @@ function runScripted(recorder: Recorder, model: Model<any>, context: TranscriptC
 			`compaction-test: expected a ${entry.expect} request, got ${category} request`,
 		);
 	}
-	if (`${model.provider}/${model.id}` !== `${PROVIDER}/${MODEL_ID}`) {
-		throw new Error(`compaction-test: unexpected model ${model.provider}/${model.id}`);
+	if (modelRef !== `${PROVIDER}/${MODEL_ID}`) {
+		throw new Error(`compaction-test: unexpected model ${modelRef}`);
 	}
-
-	recorder.calls.push({
-		category,
-		modelRef: `${model.provider}/${model.id}`,
-		texts: context.messages.map(messageText),
-		userTexts: context.messages
-			.filter((message) => message.role === "user")
-			.map(messageText),
-	});
+	recorder.script.shift();
 
 	const stream = createAssistantMessageEventStream();
 	const result = entry.result;
@@ -197,6 +201,75 @@ function runScripted(recorder: Recorder, model: Model<any>, context: TranscriptC
 	stream.end(finalMessage);
 	return stream;
 }
+
+function assertScriptComplete(recorder: Recorder, expected: readonly Category[]): void {
+	assert.deepEqual(
+		recorder.calls.map((call) => call.category),
+		[...expected],
+		"compaction-test recorded unexpected requests",
+	);
+	assert.deepEqual(
+		recorder.calls.map((call) => call.modelRef),
+		expected.map(() => `${PROVIDER}/${MODEL_ID}`),
+		"compaction-test recorded an unexpected model request",
+	);
+	assert.equal(
+		recorder.script.length,
+		0,
+		"compaction-test script was not fully consumed",
+	);
+}
+
+test("scripted provider records unexpected calls even if the exception is swallowed", () => {
+	const context = { messages: [] as Message[] };
+
+	const extraRecorder: Recorder = {
+		script: [{ expect: "conversation", result: { kind: "text", text: "FIRST_REPLY" } }],
+		calls: [],
+	};
+	runScripted(extraRecorder, FIXTURE_MODEL, context);
+	assert.throws(
+		() => runScripted(extraRecorder, FIXTURE_MODEL, context),
+		/script exhausted/,
+	);
+	assert.equal(extraRecorder.calls.length, 2);
+	assert.throws(
+		() => assertScriptComplete(extraRecorder, ["conversation"]),
+		/recorded unexpected requests/,
+	);
+
+	const categoryRecorder: Recorder = {
+		script: [{ expect: "summary", result: { kind: "text", text: "UNUSED" } }],
+		calls: [],
+	};
+	assert.throws(
+		() => runScripted(categoryRecorder, FIXTURE_MODEL, context),
+		/expected a summary request, got conversation request/,
+	);
+	assert.equal(categoryRecorder.calls.length, 1);
+	assert.equal(categoryRecorder.script.length, 1);
+	assert.throws(
+		() => assertScriptComplete(categoryRecorder, []),
+		/recorded unexpected requests/,
+	);
+
+	const modelRecorder: Recorder = {
+		script: [{ expect: "conversation", result: { kind: "text", text: "UNUSED" } }],
+		calls: [],
+	};
+	const wrongModel = { ...FIXTURE_MODEL, id: "other" };
+	assert.throws(
+		() => runScripted(modelRecorder, wrongModel, context),
+		/unexpected model compaction-test\/other/,
+	);
+	assert.equal(modelRecorder.calls.length, 1);
+	assert.equal(modelRecorder.calls[0].modelRef, `${PROVIDER}/other`);
+	assert.equal(modelRecorder.script.length, 1);
+	assert.throws(
+		() => assertScriptComplete(modelRecorder, ["conversation"]),
+		/recorded an unexpected model request/,
+	);
+});
 
 function createProviderFactory(recorder: Recorder): ExtensionFactory {
 	return (pi) => {
@@ -365,11 +438,7 @@ test("manual compaction replaces the native cut with our summary and kept tail",
 		assert.equal(result.firstKeptEntryId, ids.get("U2"));
 		assert.ok(result.tokensBefore > 0);
 
-		assert.deepEqual(
-			harness.recorder.calls.map((call) => call.category),
-			["summary"],
-		);
-		assert.equal(harness.recorder.script.length, 0);
+		assertScriptComplete(harness.recorder, ["summary"]);
 
 		const saved = compactions(harness.sessionManager);
 		assert.equal(saved.length, 1);
@@ -435,11 +504,7 @@ test("automatic compaction commits at the turn boundary and replays on the next 
 
 		await harness.session.prompt("SECOND_PROMPT_TEXT");
 
-		assert.deepEqual(
-			harness.recorder.calls.map((call) => call.category),
-			["conversation", "summary", "conversation"],
-		);
-		assert.equal(harness.recorder.script.length, 0);
+		assertScriptComplete(harness.recorder, ["conversation", "summary", "conversation"]);
 		assert.equal(compactions(harness.sessionManager).length, 1);
 
 		const replay = harness.recorder.calls[2].texts.join("\n");
@@ -448,6 +513,68 @@ test("automatic compaction commits at the turn boundary and replays on the next 
 		assert.ok(replay.includes("RECENT_REPLY"));
 		assert.ok(!replay.includes("OLDER_USER"));
 		assert.ok(!replay.includes("OLDER_REPLY"));
+	} finally {
+		await harness.dispose();
+	}
+});
+
+test("idle pre-prompt compaction summarizes existing history before allowing a new prompt", { timeout: 3000 }, async () => {
+	const olderUser = pad("IDLE_OLDER_USER", 60);
+	const olderAssistant = pad("IDLE_OLDER_ASSISTANT", 60);
+	const retainedUser = pad("IDLE_RETAINED_USER", 60);
+	const retainedAssistant = pad("IDLE_RETAINED_ASSISTANT", 60);
+	const incomingPrompt = pad("IDLE_INCOMING_PROMPT", 20);
+	const retainedUserId = { current: "" };
+	const harness = await createHarness({
+		script: [
+			{
+				expect: "summary",
+				result: { kind: "text", text: "IDLE_SUMMARY_SENTINEL", usage: makeUsage(30, 5) },
+			},
+			{
+				expect: "conversation",
+				result: { kind: "text", text: "IDLE_REPLY", usage: makeUsage(50, 5) },
+			},
+		],
+		seed: (sessionManager) => {
+			seedUser(sessionManager, olderUser);
+			seedAssistant(sessionManager, olderAssistant);
+			retainedUserId.current = seedUser(sessionManager, retainedUser);
+			// Existing history is above the 800-token threshold before any prompt.
+			seedAssistant(sessionManager, retainedAssistant, makeUsage(840, 60));
+		},
+	});
+
+	try {
+		await harness.session.prompt(incomingPrompt);
+
+		// The summary request precedes the conversation request, and the new
+		// prompt was not yet part of the summarized history.
+		assertScriptComplete(harness.recorder, ["summary", "conversation"]);
+		const summaryText = harness.recorder.calls[0].texts.join("\n");
+		assert.ok(!summaryText.includes(incomingPrompt));
+
+		const conversation = harness.recorder.calls[1];
+		const conversationText = conversation.texts.join("\n");
+		assert.ok(conversationText.includes("IDLE_SUMMARY_SENTINEL"));
+		assert.ok(conversationText.includes(retainedUser));
+		assert.ok(conversationText.includes(retainedAssistant));
+		assert.equal(
+			conversation.userTexts.filter((text) => text === incomingPrompt).length,
+			1,
+		);
+		assert.equal(conversationText.split(incomingPrompt).length - 1, 1);
+		assert.ok(!conversationText.includes(olderUser));
+		assert.ok(!conversationText.includes(olderAssistant));
+
+		const saved = compactions(harness.sessionManager);
+		assert.equal(saved.length, 1);
+		const entry = saved[0];
+		assert.equal(entry.type, "compaction");
+		if (entry.type === "compaction") {
+			assert.equal(entry.summary, "IDLE_SUMMARY_SENTINEL");
+			assert.equal(entry.firstKeptEntryId, retainedUserId.current);
+		}
 	} finally {
 		await harness.dispose();
 	}
@@ -474,11 +601,7 @@ test("overflow recovery omits once, compacts once, and stops after a second over
 	try {
 		await harness.session.prompt(pad("INCOMING_PROMPT", 20));
 
-		assert.deepEqual(
-			harness.recorder.calls.map((call) => call.category),
-			["conversation", "summary", "conversation"],
-		);
-		assert.equal(harness.recorder.script.length, 0);
+		assertScriptComplete(harness.recorder, ["conversation", "summary", "conversation"]);
 
 		const retry = harness.recorder.calls[2];
 		const retryText = retry.texts.join("\n");

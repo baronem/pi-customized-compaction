@@ -128,43 +128,43 @@ function compactionDraft(result: NonNullable<SummaryResult>): CompactionEntryDra
   };
 }
 
+// Pi 1.12.0 tags selectable virtual catalog models with this public `api`
+// value. Use the exposed model field rather than a private Pi predicate.
+const VIRTUAL_MODEL_API = "pi-virtual";
+
 /**
- * For turn boundaries the policy window comes from the physical assistant
- * response model when it can be identified in the registry (virtual model
- * selections route to a physical model). The documented assistant
- * `provider`/`model` pair is authoritative; `responseModel` is a provider
- * alias and neither field is split on slashes. A recognizable physical
- * selection keeps its own metadata. Otherwise fall back to valid selected
- * model metadata. No model request is made for this lookup.
+ * For turn boundaries, a physical selection's own metadata governs the policy
+ * window, even if it was changed while the reply was in flight. Only a virtual
+ * selection resolves its window from the physical reply model recorded by the
+ * assistant, through the registry. The documented assistant `provider`/`model`
+ * pair is authoritative; `responseModel` is a same-provider alias and neither
+ * field is split on slashes. No request or router call is made for this lookup.
  */
 export function turnPolicyModel(
   registry: Pick<ExtensionContext["modelRegistry"], "find"> | undefined,
   selected: Model<Api> | undefined,
   assistant: Pick<AssistantMessageLike, "provider" | "model" | "responseModel">,
 ): Model<Api> | undefined {
-  const findUsable = (provider: string, id: string): Model<Api> | undefined => {
+  if (!selected) return undefined;
+  if (selected.api !== VIRTUAL_MODEL_API) {
+    return isUsableModel(selected) ? selected : undefined;
+  }
+
+  const findUsablePhysical = (provider: string, id: string): Model<Api> | undefined => {
     if (!registry || !provider || !id) return undefined;
     try {
       const found = registry.find(provider, id);
-      return isUsableModel(found) ? found : undefined;
+      return isUsableModel(found) && found.api !== VIRTUAL_MODEL_API ? found : undefined;
     } catch {
       return undefined;
     }
   };
 
-  if (
-    isUsableModel(selected) &&
-    selected.provider === assistant.provider &&
-    selected.id === assistant.model
-  ) {
-    return selected;
-  }
-
-  const dispatched = findUsable(assistant.provider, assistant.model);
+  const dispatched = findUsablePhysical(assistant.provider, assistant.model);
   if (dispatched) return dispatched;
 
   if (assistant.responseModel && assistant.responseModel !== assistant.model) {
-    const reported = findUsable(assistant.provider, assistant.responseModel);
+    const reported = findUsablePhysical(assistant.provider, assistant.responseModel);
     if (reported) return reported;
   }
 

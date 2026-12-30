@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type {
+  Api,
   AssistantMessage,
   Model,
   Usage,
@@ -35,7 +36,7 @@ function usage(input: number): Usage {
   };
 }
 
-function model(overrides: Partial<Model<"openai-completions">> = {}): Model<"openai-completions"> {
+function model(overrides: Partial<Model<Api>> = {}): Model<Api> {
   return {
     id: "chat",
     name: "fixture chat",
@@ -416,8 +417,13 @@ test("pending repair visibility rejects a foreign replacement or wrong marker id
   );
 });
 
-test("turn policy model prefers the documented physical pair and does not split slashes", () => {
-  const selected = model({ provider: "router", id: "auto", contextWindow: 1000 });
+test("turn policy model uses the dispatched physical pair for a virtual selection", () => {
+  const selected = model({
+    api: "pi-virtual",
+    provider: "router",
+    id: "auto",
+    contextWindow: 1000,
+  });
   const physical = model({
     provider: "openrouter",
     id: "anthropic/claude",
@@ -461,7 +467,7 @@ test("turn policy model prefers the documented physical pair and does not split 
   );
 });
 
-test("turn policy model keeps recognizable physical selection metadata and uses exact alias fallback", () => {
+test("turn policy model uses selected metadata for a physical model and exact alias fallback for virtual", () => {
   const selected = model({ provider: "p", id: "same", contextWindow: 777 });
   const registry = {
     find: (provider: string, id: string) =>
@@ -472,7 +478,12 @@ test("turn policy model keeps recognizable physical selection metadata and uses 
     selected,
   );
 
-  const virtual = model({ provider: "router", id: "auto", contextWindow: 1000 });
+  const virtual = model({
+    api: "pi-virtual",
+    provider: "router",
+    id: "auto",
+    contextWindow: 1000,
+  });
   const alias = model({ provider: "p", id: "alias", contextWindow: 2000 });
   const wrongAlias = model({ provider: "vendor", id: "alias", contextWindow: 3000 });
   const aliasRegistry = {
@@ -498,4 +509,90 @@ test("turn policy model keeps recognizable physical selection metadata and uses 
     }),
     virtual,
   );
+
+  const virtualLookup = model({
+    api: "pi-virtual",
+    provider: "p",
+    id: "other-virtual",
+    contextWindow: 9000,
+  });
+  const onlyVirtualRegistry = {
+    find: (provider: string, id: string) =>
+      provider === "p" && id === "missing" ? virtualLookup : undefined,
+  };
+  assert.equal(
+    turnPolicyModel(onlyVirtualRegistry, virtual, {
+      provider: "p",
+      model: "missing",
+    }),
+    virtual,
+  );
+
+  const unusableVirtual = model({
+    api: "pi-virtual",
+    provider: "router",
+    id: "auto",
+    contextWindow: 0,
+  });
+  assert.equal(
+    turnPolicyModel(aliasRegistry, unusableVirtual, {
+      provider: "p",
+      model: "missing",
+    }),
+    undefined,
+  );
+});
+
+test("turn policy model ignores a prior reply model after a mid-run switch to a physical selection", () => {
+  const selected = model({
+    provider: "fixture",
+    id: "selected",
+    contextWindow: 20_000,
+  });
+  const priorReplyModel = model({
+    provider: "fixture",
+    id: "prior",
+    contextWindow: 1_000_000,
+  });
+  let registryLookups = 0;
+  const registry = {
+    find: (provider: string, id: string) => {
+      registryLookups++;
+      if (provider === "fixture" && id === "prior") return priorReplyModel;
+      return undefined;
+    },
+  };
+
+  assert.equal(
+    turnPolicyModel(registry, selected, {
+      provider: "fixture",
+      model: "prior",
+      responseModel: "prior-alias",
+    }),
+    selected,
+  );
+  assert.equal(registryLookups, 0);
+
+  const unusableSelected = model({
+    provider: "fixture",
+    id: "selected",
+    contextWindow: 0,
+  });
+  assert.equal(
+    turnPolicyModel(registry, unusableSelected, {
+      provider: "fixture",
+      model: "prior",
+    }),
+    undefined,
+  );
+  assert.equal(registryLookups, 0);
+
+  assert.equal(
+    turnPolicyModel(registry, undefined, {
+      provider: "fixture",
+      model: "prior",
+    }),
+    undefined,
+  );
+  assert.equal(registryLookups, 0);
 });
